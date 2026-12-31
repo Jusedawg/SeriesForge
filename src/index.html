@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SickChill · Library</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10151d;color:#eff5fc;font:15px/1.5 system-ui,sans-serif}
+main{width:min(1120px,94%);margin:auto;padding:30px 0}
+header,nav,footer,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #303c49;padding-bottom:24px}
+strong{font-size:21px;letter-spacing:-.6px}strong span,.accent{color:#6fe4bf}
+h1{font-size:32px;letter-spacing:-1px;margin:28px 0 16px}h2{margin:12px 0}p,small,#count,header div{color:#acbdcf}
+button,input,select{font:inherit;color:inherit;background:#1b2532;border:1px solid #39495c;padding:9px 14px;border-radius:8px}
+button,select{cursor:pointer}button:hover:not(:disabled){background:#304155}button:disabled{opacity:.4;cursor:default}
+input{flex:1;min-width:220px}nav{margin:18px 0}#count{margin-right:auto}
+.row{display:grid;grid-template-columns:2fr 1fr 1.25fr 18px;gap:15px;align-items:center;text-align:left;width:100%;border:0;border-bottom:1px solid #2b3643;border-radius:0;padding:14px;background:#171f2b}
+.row small{display:block;font-weight:400;font-size:13px}.row b{overflow-wrap:anywhere}.row i{color:#8fa9be;font-size:22px}
+#rows{border-radius:10px;overflow:hidden}dialog{width:min(680px,96%);background:#171f2b;color:inherit;border:1px solid #455567;border-radius:14px;padding:24px}
+dialog::backdrop{background:#060a11bb}#close{float:right}.episode{border-top:1px solid #354050;padding:9px 0;overflow-wrap:anywhere}footer{margin-top:15px;justify-content:flex-end}
+@media(max-width:650px){.row{grid-template-columns:1fr auto;gap:6px}.row i{display:none}.row span:nth-child(3){grid-column:1/3}.tools input,#count{flex-basis:100%}}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:0 0 20px}
+#stats div{background:#1b2532;border-radius:9px;padding:14px}
+#stats small{display:block}#stats b{font-size:21px}
+progress{display:block;accent-color:#6fe4bf;width:100%;height:7px;margin:6px 0}
+.check{float:right;padding:4px 9px;font-size:13px}
+form{padding:10px 0}form input[type=text]{width:100%;margin:8px 0}form label{display:inline-block;margin-right:10px}
+output{display:block;margin-top:10px;color:#6fe4bf}
+</style>
+<main>
+<header><strong>Sick<span>Chill</span></strong><div>{{mode}} · Rust 0.3.0</div></header>
+<h1>TV shows</h1><section id="stats" aria-label="Library totals"></section>
+<div class="tools">
+<input type="search" id="q" aria-label="Search shows" placeholder="Search by title, network, genre or ID">
+<select id="kind" aria-label="Show filter">
+<option value="">All shows</option><option value="wanted">Wanted episodes</option><option value="hevc">HEVC profiles</option><option value="anime">Anime</option><option value="series">Non-anime</option><option value="active">Unpaused</option><option value="paused">Paused</option></select>
+<button id="refresh">Refresh</button></div>
+<nav><span id="count" role="status"></span><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></nav>
+<div id="rows"></div>
+<dialog id="detail" aria-labelledby="title"><button id="close">Close</button><h2 id="title"></h2><p id="profile"></p><p id="dates"></p><div id="eps"></div>
+<footer><button id="newer">Newer</button><button id="older">Older</button></footer></dialog>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
+async function get(url){const r=await fetch(url);if(!r.ok)throw Error(r.status);return r.json()}
+let page=1,request=0,episodeRequest=0,timer;
+async function load(p){
+ const token=++request;
+ try{
+  const data=await get('/shows?'+new URLSearchParams({q:el('q').value,kind:el('kind').value,page:p}));
+  if(token!==request)return;
+  page=data.page;
+  el('count').textContent=data.total.toLocaleString()+' shows';
+  el('page').textContent=page+' / '+data.pages;
+  el('prev').disabled=page===1;el('next').disabled=page===data.pages;
+  const lib=data.summary;
+  el('stats').replaceChildren(...[['Episodes',lib.episodes],['Downloaded or archived',lib.downloaded],['Wanted and aired',lib.wanted],['Snatched',lib.snatched],['HEVC profiles',lib.hevc],['Recorded size',(lib.size/1e12).toFixed(2)+' TB']].map(([label,value])=>{
+    const card=node('div','');card.append(node('small',label),node('b',value.toLocaleString()));return card;
+  }));
+  const rows=data.items.map(s=>{
+   const row=node('button','');row.className='row';
+   const title=node('b',s.name);title.append(node('small',[s.year||'',s.network,s.anime?'Anime':''].filter(Boolean).join(' · ')));
+   const quality=node('span',s.hevc?'HEVC':s.allowed.length===1?s.allowed[0]:'Custom');
+   if(s.hevc)quality.className='accent';
+   quality.append(node('small',s.allowed.length+' allowed · '+s.preferred.length+' preferred'));
+   const st=s.stats;
+   const progress=node('span',s.paused?'Paused':s.status);
+   if(st.total){
+    const bar=node('progress','');bar.max=st.total;bar.value=st.downloaded;bar.setAttribute('aria-label','Downloaded or archived');
+    progress.append(bar,node('small',st.downloaded+' / '+st.total+' complete'));
+   }else progress.append(node('small','No counted episodes'));
+   row.append(title,progress,quality,node('i','>'));
+   row.onclick=()=>{el('title').textContent=s.name;el('profile').textContent='Allowed · '+(s.allowed.join(', ')||'None')+'  /  Preferred · '+(s.preferred.join(', ')||'None');const date=n=>n && n<=3652059?new Date((n-719163)*86400000).toISOString().slice(0,10):'Unknown';
+    el('dates').textContent=st.episodes+' episodes | '+st.wanted+' wanted | '+st.snatched+' snatched | Next air date '+date(st.next_air)+' | '+(s.size/1e9).toFixed(2)+' GB';
+    el('detail').showModal();episodes(s.id,1)};
+   return row;
+  });
+  el('rows').replaceChildren(...(rows.length?rows:[node('p','No shows match these filters.')]));
+ }catch{if(token===request)el('count').textContent='Unable to load shows. Check the local server.'}
+}
+function checker(ep,row){
+ const toggle=node('button','Check release');toggle.className='check';row.prepend(toggle);
+ const form=node('form','');form.hidden=true;
+ const field=node('input','');field.type='text';field.required=true;field.maxLength=2048;
+ field.placeholder='Paste a release name for this episode';field.setAttribute('aria-label','Candidate release');
+ const proper=node('input','');proper.type='checkbox';const label=node('label',' Include corrections');label.prepend(proper);
+ const submit=node('button','Preview only');const result=node('output','');
+ form.append(field,label,submit,result);row.append(form);
+ toggle.onclick=()=>{form.hidden=!form.hidden;if(!form.hidden)field.focus()};
+ form.onsubmit=async event=>{
+  event.preventDefault();submit.disabled=true;result.textContent='Checking...';
+  try{
+   const response=await fetch('/preview/'+ep.id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:field.value,propers:proper.checked})});
+   if(!response.ok)throw Error();
+   const data=await response.json(),r=data.release;
+   const reason={WrongShow:'Title does not match',WrongEpisode:'Select one matching episode',UnknownQuality:'Insufficient quality tags',OutsideProfile:'Outside quality profile',Protected:'Episode status blocks changes',Duplicate:'Duplicate',Wanted:'Eligible for wanted episode',Upgrade:'Eligible upgrade',Final:'Already at final quality',NotPreferred:'Not preferred',Proper:'Matching correction',UnverifiedCorrection:'Unverified correction'};
+   result.textContent=[reason[data.decision],data.paused?'Show paused':'',r.quality||'Unknown quality',r.source,r.codec,r.correction,r.group].filter(Boolean).join(' / ');
+  }catch{result.textContent='Could not check release.'}finally{submit.disabled=false}
+ };
+}
+async function episodes(id,p){
+ const token=++episodeRequest;
+ el('eps').textContent='Loading episodes…';el('newer').disabled=el('older').disabled=true;
+ try{
+  const items=await get('/episodes/'+id+'?page='+p);
+  if(token!==episodeRequest)return;
+  el('eps').textContent=items.length?'':'No episodes found.';
+  for(const ep of items.slice(0,50)){
+   const row=node('div','S'+ep.season+' E'+ep.episode+' · '+ep.name);row.className='episode';
+   row.append(document.createElement('br'),node('small',[ep.status,...ep.quality].join(' · ')));checker(ep,row);el('eps').append(row);
+  }
+  el('newer').disabled=p===1;el('older').disabled=items.length<=50;
+  el('newer').onclick=()=>episodes(id,p-1);el('older').onclick=()=>episodes(id,p+1);
+  el('detail').scrollTop=0;
+ }catch{if(token===episodeRequest)el('eps').textContent='Could not load episodes.'}
+}
+el('q').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>load(1),150)};
+el('kind').onchange=()=>load(1);el('refresh').onclick=()=>load(page);
+el('prev').onclick=()=>load(page-1);el('next').onclick=()=>load(page+1);
+el('close').onclick=()=>el('detail').close();load(1);
+</script></html>
