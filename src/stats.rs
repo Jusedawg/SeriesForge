@@ -15,7 +15,7 @@ pub struct Stats {
 
 impl Stats {
     // Match home.py's regular-season counts and Python ordinal dates.
-    fn record(&mut self, season: i64, episode: i64, date: i64, status: i64, today: i64) {
+    pub fn record(&mut self, season: i64, episode: i64, date: i64, status: i64, today: i64) {
         self.episodes += 1;
         if season <= 0 {
             return;

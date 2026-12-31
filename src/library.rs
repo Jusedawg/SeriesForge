@@ -37,8 +37,10 @@ fn labels(mask: u64) -> Vec<&'static str> {
 
 #[derive(Serialize, Clone)]
 pub struct Show {
-    id: i64,
-    stats: crate::stats::Stats,
+    pub id: i64,
+    pub removed: bool,
+    pub local: bool,
+    pub stats: crate::stats::Stats,
     size: u64,
     name: String,
     network: String,
@@ -66,7 +68,7 @@ pub struct Summary {
 }
 pub struct Catalog {
     pub shows: Vec<Show>,
-    pub summary: Summary,
+    pub positions: std::collections::HashMap<i64, usize>,
     pub day: i64,
 }
 
@@ -74,46 +76,114 @@ pub fn load(db: &Connection) -> rusqlite::Result<Catalog> {
     let tx = db.unchecked_transaction()?;
     let day = crate::stats::today(db)?;
     let mut stats = crate::stats::aggregate(db, day)?;
-    let mut query=db.prepare("SELECT indexer_id, coalesce(show_name,''),coalesce(custom_name,''),
-        coalesce(network,''),coalesce(status,''),coalesce(startyear,0),coalesce(anime,0),
-        coalesce(paused,0),coalesce(quality,0),coalesce(genre,''),coalesce(show_size,0) FROM tv_shows WHERE indexer_id IS NOT NULL")?;
+    let mut query = db.prepare(SHOW_SQL)?;
     let mut shows = query
-        .query_map([], |r| {
-            let id: i64 = r.get(0)?;
-            let original: String = r.get(1)?;
-            let custom: String = r.get(2)?;
-            let network: String = r.get(3)?;
-            let genre: String = r.get(9)?;
-            let search = format!("{original} {custom} {network} {genre} {id}").to_lowercase();
-            let mask: u64 = r.get(8)?;
-            let allowed = labels(mask);
-            let preferred = labels(mask >> 22);
-            let hevc = allowed.iter().chain(&preferred).any(|s| s.contains("HEVC"));
-            Ok(Show {
-                id,
-                stats: stats.remove(&id).unwrap_or_default(),
-                size: r.get(10)?,
-                name: if custom.is_empty() { original } else { custom },
-                network,
-                status: r.get(4)?,
-                year: r.get(5)?,
-                anime: r.get(6)?,
-                paused: r.get(7)?,
-                allowed,
-                preferred,
-                hevc,
-                search,
-            })
+        .query_map([], |row| {
+            read_show(
+                row,
+                stats.remove(&row.get::<_, i64>(0)?).unwrap_or_default(),
+            )
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     shows.sort_by_cached_key(|s| (s.name.to_lowercase(), s.id));
     drop(query);
     tx.commit()?;
-    let mut summary = Summary {
-        shows: shows.len(),
-        ..Default::default()
-    };
-    for show in &shows {
+    let positions = shows.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+    Ok(Catalog {
+        shows,
+        positions,
+        day,
+    })
+}
+const SHOW_SQL:&str="SELECT indexer_id, coalesce(show_name,''),coalesce(custom_name,''),
+        coalesce(network,''),coalesce(status,''),coalesce(startyear,0),coalesce(anime,0),
+        coalesce(paused,0),coalesce(quality,0),coalesce(genre,''),coalesce(show_size,0) FROM tv_shows WHERE indexer_id IS NOT NULL";
+fn read_show(r: &rusqlite::Row<'_>, stats: crate::stats::Stats) -> rusqlite::Result<Show> {
+    let id: i64 = r.get(0)?;
+    let original: String = r.get(1)?;
+    let custom: String = r.get(2)?;
+    let network: String = r.get(3)?;
+    let genre: String = r.get(9)?;
+    let search = format!("{original} {custom} {network} {genre} {id}").to_lowercase();
+    let mask: u64 = r.get(8)?;
+    let allowed = labels(mask);
+    let preferred = labels(mask >> 22);
+    let hevc = allowed.iter().chain(&preferred).any(|s| s.contains("HEVC"));
+    Ok(Show {
+        id,
+        stats,
+        removed: false,
+        local: false,
+        size: r.get(10)?,
+        name: if custom.is_empty() { original } else { custom },
+        network,
+        status: r.get(4)?,
+        year: r.get(5)?,
+        anime: r.get(6)?,
+        paused: r.get(7)?,
+        allowed,
+        preferred,
+        hevc,
+        search,
+    })
+}
+
+pub fn read_one(db: &Connection, id: i64) -> rusqlite::Result<Show> {
+    let tx = db.unchecked_transaction()?;
+    let day = crate::stats::today(db)?;
+    let mut stats = crate::stats::Stats::default();
+    {
+        let mut stmt=db.prepare_cached("SELECT coalesce(season,0),coalesce(episode,0),coalesce(airdate,0),coalesce(status,-9223372036854775808) FROM tv_episodes WHERE showid=?")?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            stats.record(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, day)
+        }
+    }
+    let show = db
+        .prepare_cached(&format!("{SHOW_SQL} AND indexer_id=?"))?
+        .query_row([id], |r| read_show(r, stats))?;
+    tx.commit()?;
+    Ok(show)
+}
+
+impl Catalog {
+    pub fn membership(&mut self, id: i64, title: String, removed: bool) {
+        if let Some(&idx) = self.positions.get(&id) {
+            self.shows[idx].removed = removed;
+        } else if !title.is_empty() {
+            let show = Show {
+                id,
+                name: title.clone(),
+                removed,
+                local: true,
+                search: format!("{} {id}", title.to_lowercase()),
+                stats: Default::default(),
+                size: 0,
+                network: String::new(),
+                status: "Local".into(),
+                year: 0,
+                anime: false,
+                paused: false,
+                allowed: vec![],
+                preferred: vec![],
+                hevc: false,
+            };
+            let key = (title.to_lowercase(), id);
+            let index = self
+                .shows
+                .partition_point(|s| (s.name.to_lowercase(), s.id) < key);
+            self.shows.insert(index, show);
+            for (i, s) in self.shows.iter().enumerate().skip(index) {
+                self.positions.insert(s.id, i);
+            }
+        }
+    }
+}
+
+fn summary(shows: &[Show]) -> Summary {
+    let mut summary = Summary::default();
+    for show in shows.iter().filter(|s| !s.removed) {
+        summary.shows += 1;
         summary.episodes += show.stats.episodes;
         summary.downloaded += show.stats.downloaded;
         summary.snatched += show.stats.snatched;
@@ -122,11 +192,7 @@ pub fn load(db: &Connection) -> rusqlite::Result<Catalog> {
         summary.size += show.size;
         summary.hevc += usize::from(show.hevc);
     }
-    Ok(Catalog {
-        shows,
-        summary,
-        day,
-    })
+    summary
 }
 
 #[derive(Default, Deserialize)]
@@ -153,15 +219,17 @@ pub fn list(catalog: &Catalog, filter: &Filter) -> Page {
         .shows
         .iter()
         .filter(|s| {
-            (match filter.kind.as_str() {
-                "anime" => s.anime,
-                "series" => !s.anime,
-                "wanted" => s.stats.wanted > 0,
-                "paused" => s.paused,
-                "active" => !s.paused,
-                "hevc" => s.hevc,
-                _ => true,
-            }) && (q.is_empty() || s.search.contains(&q))
+            s.removed == (filter.kind == "removed")
+                && (match filter.kind.as_str() {
+                    "anime" => s.anime,
+                    "series" => !s.anime,
+                    "wanted" => s.stats.wanted > 0,
+                    "paused" => s.paused,
+                    "active" => !s.paused,
+                    "hevc" => s.hevc,
+                    _ => true,
+                })
+                && (q.is_empty() || s.search.contains(&q))
         })
         .collect();
     let total = matches.len();
@@ -174,7 +242,7 @@ pub fn list(catalog: &Catalog, filter: &Filter) -> Page {
         .cloned()
         .collect();
     Page {
-        summary: catalog.summary,
+        summary: summary(&catalog.shows),
         total,
         items,
         pages,

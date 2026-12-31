@@ -1,0 +1,1 @@
+A Rust TV library manager for large collections, with HEVC quality profiles, release previews, episode statistics, and a persistent priority queue.

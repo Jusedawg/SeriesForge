@@ -1,6 +1,7 @@
 mod audit;
 mod library;
 mod migrate;
+mod queue;
 mod release;
 mod stats;
 use axum::{
@@ -19,8 +20,29 @@ use std::{
 
 #[derive(Clone)]
 struct App {
+    queue: Arc<queue::Queue>,
     shows: Arc<RwLock<Catalog>>,
     db: Arc<Mutex<Connection>>,
+}
+
+async fn jobs(State(app): State<App>) -> Result<Json<queue::Status>, StatusCode> {
+    let q = app.queue;
+    tokio::task::spawn_blocking(move || q.status())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+async fn enqueue(
+    State(app): State<App>,
+    Json(request): Json<queue::Request>,
+) -> Result<Json<usize>, StatusCode> {
+    let q = app.queue;
+    tokio::task::spawn_blocking(move || q.enqueue(request))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 async fn shows(State(app): State<App>, Query(filter): Query<Filter>) -> Json<library::Page> {
@@ -71,7 +93,7 @@ fn refresh(app: App, db: Connection, mut current: i64) {
             let next = version(&db)?;
             if current != next || stats::today(&db)? != app.shows.read().unwrap().day {
                 let rows = library::load(&db)?;
-                *app.shows.write().unwrap() = rows;
+                app.queue.replace(rows)?;
                 current = next;
             }
             Ok(())
@@ -86,14 +108,14 @@ fn refresh(app: App, db: Connection, mut current: i64) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(arg) = std::env::args_os().nth(1) else {
         eprintln!(
-            "Usage: sickchill-v03 <database> | --demo | --parse NAME | --audit DATABASE | --migrate SOURCE NEW_DIRECTORY"
+            "Usage: seriesforge <database> | --demo | --parse NAME | --stress DATABASE | --audit DATABASE | --migrate SOURCE NEW_DIRECTORY"
         );
         std::process::exit(2);
     };
     if arg == "--migrate" {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         if args.len() != 2 {
-            return Err("Usage: sickchill-v03 --migrate SOURCE NEW_DIRECTORY".into());
+            return Err("Usage: seriesforge --migrate SOURCE NEW_DIRECTORY".into());
         }
         return migrate::migrate(args[0].as_ref(), args[1].as_ref());
     }
@@ -106,7 +128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let audit = arg == "--audit";
-    let arg = if audit {
+    let stress = arg == "--stress";
+    let arg = if audit || stress {
         std::env::args_os().nth(2).ok_or("Expected database path")?
     } else {
         arg
@@ -147,12 +170,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let rows = library::load(&db)?;
     eprintln!("Loaded {} shows in {:?}", rows.shows.len(), start.elapsed());
+    let catalog = Arc::new(RwLock::new(rows));
+    let workers = std::env::var("SERIESFORGE_WORKERS")
+        .unwrap_or_else(|_| "4".into())
+        .parse::<usize>()?;
+    if !(1..=16).contains(&workers) {
+        return Err("SERIESFORGE_WORKERS must be 1 through 16".into());
+    }
+    let db = Arc::new(Mutex::new(db));
+    let readers = (0..workers)
+        .map(|_| {
+            if demo {
+                Ok(db.clone())
+            } else {
+                open().map(|c| Arc::new(Mutex::new(c)))
+            }
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if stress {
+        let folder = std::env::temp_dir().join(format!(
+            "seriesforge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder)?;
+        let file = folder.join("stress.db");
+        queue::stress(&file, catalog, readers)?;
+        std::fs::remove_file(&file)?;
+        std::fs::remove_file(file.with_extension("db.lock"))?;
+        std::fs::remove_dir(folder)?;
+        return Ok(());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8185").await?;
+    let sidecar = std::path::Path::new(&arg).with_extension("seriesforge.db");
+    let queue = queue::open(
+        (!demo).then_some(sidecar.as_path()),
+        catalog.clone(),
+        workers,
+    )?;
+    let _workers = queue.start(readers);
     let state = App {
-        shows: Arc::new(RwLock::new(rows)),
-        db: Arc::new(Mutex::new(db)),
+        queue,
+        shows: catalog,
+        db,
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8184").await?;
-
     if let Some(reader) = reader {
         let app = state.clone();
 
@@ -168,12 +231,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if demo {
                             "Demo library"
                         } else {
-                            "Read-only library"
+                            "Local library"
                         },
                     ))
                 }),
             )
             .route("/preview/{id}", post(preview))
+            .route("/queue", get(jobs).post(enqueue))
             .route("/shows", get(shows))
             .route("/episodes/{id}", get(episodes))
             .layer(axum::middleware::from_fn(
@@ -182,7 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                  next: axum::middleware::Next| async move {
                     if !matches!(
                         headers.get("host").and_then(|v| v.to_str().ok()),
-                        Some("127.0.0.1:8184" | "localhost:8184")
+                        Some("127.0.0.1:8185" | "localhost:8185")
                     ) {
                         return Err(StatusCode::FORBIDDEN);
                     }
@@ -194,7 +258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             ))
             .with_state(state);
-    eprintln!("Open http://127.0.0.1:8184");
+    eprintln!("Open http://127.0.0.1:8185");
     axum::serve(listener, router).await?;
     Ok(())
 }

@@ -1,7 +1,11 @@
 [package]
-name = "sickchill"
-version = "0.3.0"
+name = "seriesforge"
+version = "0.4.0"
+license = "GPL-3.0-or-later"
 edition = "2024"
+description = "A Rust TV library manager for large collections, with HEVC quality profiles, release previews, episode statistics, and a persistent priority queue."
+repository = "https://github.com/Jusedawg/SeriesForge"
+readme = "README.md"
 
 [dependencies]
 regex = "1"
@@ -10,8 +14,3 @@ axum = "0.8"
 tokio = {version="1", features=["rt-multi-thread","macros","net","time"]}
 rusqlite = {version="0.32", features=["bundled","backup"]}
 serde = {version="1", features=["derive"]}
-
-
-[[bin]]
-name = "sickchill-v03"
-path = "src/main.rs"

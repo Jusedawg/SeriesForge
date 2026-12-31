@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SickChill · Library</title>
+<title>SeriesForge · Library</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10151d;color:#eff5fc;font:15px/1.5 system-ui,sans-serif}
 main{width:min(1120px,94%);margin:auto;padding:30px 0}
@@ -24,18 +24,31 @@ progress{display:block;accent-color:#6fe4bf;width:100%;height:7px;margin:6px 0}
 .check{float:right;padding:4px 9px;font-size:13px}
 form{padding:10px 0}form input[type=text]{width:100%;margin:8px 0}form label{display:inline-block;margin-right:10px}
 output{display:block;margin-top:10px;color:#6fe4bf}
+#jobs{background:#17222f;border:1px solid #314253;border-radius:10px;margin:20px 0;padding:16px}
+#jobs summary{cursor:pointer;font-weight:600}#counts{color:#6fe4bf;font-weight:400}
+#history{color:#acbdcf;font-size:13px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:5px}
+#jobMessage{margin:0 0 12px}#manage{margin-bottom:15px}#addShow input{min-width:130px;width:140px}
+#jobs button,#manage button{padding:6px 10px}
 </style>
 <main>
-<header><strong>Sick<span>Chill</span></strong><div>{{mode}} · Rust 0.3.0</div></header>
+<header><strong>Series<span>Forge</span></strong><div>{{mode}} · Rust 0.4.0</div></header>
+<details id="jobs" open><summary>Activity &nbsp; <span id="counts"></span></summary>
+<p id="jobDetail"></p><div class="tools"><button id="bulk">Refresh all shows</button><span id="lastJob"></span></div>
+<details><summary>Recent requests</summary><div id="history"></div></details></details>
+<details><summary>Add a local show</summary><form class="tools" id="addShow">
+<input id="showId" type="number" min="1" max="2147483647" required placeholder="TVDB ID" aria-label="TVDB ID">
+<input id="showName" maxlength="200" required placeholder="Show title" aria-label="Show title"><button>Add show</button></form>
+<small>Creates a local entry or restores an existing show. No TVDB requests are made.</small></details>
+<output id="jobMessage"></output>
 <h1>TV shows</h1><section id="stats" aria-label="Library totals"></section>
 <div class="tools">
 <input type="search" id="q" aria-label="Search shows" placeholder="Search by title, network, genre or ID">
 <select id="kind" aria-label="Show filter">
-<option value="">All shows</option><option value="wanted">Wanted episodes</option><option value="hevc">HEVC profiles</option><option value="anime">Anime</option><option value="series">Non-anime</option><option value="active">Unpaused</option><option value="paused">Paused</option></select>
+<option value="">All shows</option><option value="wanted">Wanted episodes</option><option value="hevc">HEVC profiles</option><option value="anime">Anime</option><option value="series">Non-anime</option><option value="active">Unpaused</option><option value="removed">Removed shows</option><option value="paused">Paused</option></select>
 <button id="refresh">Refresh</button></div>
 <nav><span id="count" role="status"></span><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></nav>
 <div id="rows"></div>
-<dialog id="detail" aria-labelledby="title"><button id="close">Close</button><h2 id="title"></h2><p id="profile"></p><p id="dates"></p><div id="eps"></div>
+<dialog id="detail" aria-labelledby="title"><button id="close">Close</button><h2 id="title"></h2><p id="profile"></p><p id="dates"></p><div class="tools" id="manage"></div><div id="eps"></div>
 <footer><button id="newer">Newer</button><button id="older">Older</button></footer></dialog>
 </main>
 <script>
@@ -71,12 +84,45 @@ async function load(p){
    row.append(title,progress,quality,node('i','>'));
    row.onclick=()=>{el('title').textContent=s.name;el('profile').textContent='Allowed · '+(s.allowed.join(', ')||'None')+'  /  Preferred · '+(s.preferred.join(', ')||'None');const date=n=>n && n<=3652059?new Date((n-719163)*86400000).toISOString().slice(0,10):'Unknown';
     el('dates').textContent=st.episodes+' episodes | '+st.wanted+' wanted | '+st.snatched+' snatched | Next air date '+date(st.next_air)+' | '+(s.size/1e9).toFixed(2)+' GB';
-    el('detail').showModal();episodes(s.id,1)};
+    controls(s);el('detail').showModal();episodes(s.id,1)};
    return row;
   });
   el('rows').replaceChildren(...(rows.length?rows:[node('p','No shows match these filters.')]));
  }catch{if(token===request)el('count').textContent='Unable to load shows. Check the local server.'}
 }
+let finished=-1;
+async function poll(){
+ try{
+  const q=await get('/queue');
+  el('counts').textContent=q.queued+' queued / '+q.running+' running';
+  el('jobDetail').textContent=q.workers+' workers · '+q.completed+' completed · '+q.failed+' failed · '+q.recovered+' recovered at startup';
+  el('history').replaceChildren(...q.recent.map(([id,kind,state,error])=>node('div',kind+' #'+id+' · '+state+' '+error)));
+  if(finished!==-1 && finished!==q.completed)load(page);
+  finished=q.completed;
+ }catch{el('counts').textContent='Queue unavailable'}
+}
+async function enqueue(action,id=0,title=''){
+ const out=el('detail').open?el('actionResult'):el('jobMessage');
+ try{
+  const r=await fetch('/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,id,title})});
+  if(!r.ok)throw Error();
+  const n=await r.json();
+  if(el('detail').open)el('detail').close();
+  el('jobMessage').textContent=n?action+' · '+n.toLocaleString()+' queued':'Already queued';
+  if(action==='add')el('addShow').reset();
+  setTimeout(()=>{poll();load(page)},150);
+ }catch{out.textContent='Could not queue this request.'}
+}
+function controls(s){
+ const box=el('manage');box.replaceChildren();
+ const button=(label,action)=>{const b=node('button',label);b.onclick=()=>enqueue(action,s.id);box.append(b)};
+ if(!s.removed && !s.local){button('Refresh episodes','refresh');button('Update metadata','update')}
+ button(s.removed?'Restore show':'Remove from SeriesForge',s.removed?'add':'remove');
+ const result=node('output','');result.id='actionResult';box.append(result);
+}
+el('bulk').onclick=()=>enqueue('all');
+el('addShow').onsubmit=e=>{e.preventDefault();enqueue('add',Number(el('showId').value),el('showName').value)};
+poll();setInterval(poll,1000);
 function checker(ep,row){
  const toggle=node('button','Check release');toggle.className='check';row.prepend(toggle);
  const form=node('form','');form.hidden=true;
